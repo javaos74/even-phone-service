@@ -1,3 +1,4 @@
+// 전화서비스 for Even Realities G2 — Charles Kim (github.com/javaos74/even-phone-service)
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";

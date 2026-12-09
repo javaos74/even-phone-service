@@ -15,7 +15,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   mcpToken: import.meta.env.VITE_MCP_TOKEN || '',
   // OpenRouter Speech-to-Text. 모델 목록: GET https://openrouter.ai/api/v1/audio/transcriptions/models
   sttUrl: import.meta.env.VITE_STT_URL || 'https://openrouter.ai/api/v1/audio/transcriptions',
-  sttModel: import.meta.env.VITE_STT_MODEL || 'openai/gpt-4o-mini-transcribe',
+  sttModel: import.meta.env.VITE_STT_MODEL || 'qwen/qwen-audio-3.1-asr-flash',
   sttApiKey: import.meta.env.VITE_STT_API_KEY || '',
 }
 

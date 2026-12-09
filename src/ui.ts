@@ -3,6 +3,13 @@ import type { AppConfig } from './config'
 
 type Status = 'idle' | 'listening' | 'working' | 'error'
 
+declare const __APP_VERSION__: string
+const APP_VERSION = __APP_VERSION__
+export const DEVELOPER = {
+  name: 'Charles Kim',
+  repo: 'github.com/javaos74/even-phone-service',
+}
+
 let statusEl: HTMLDivElement
 let mirrorEl: HTMLPreElement
 let logEl: HTMLUListElement
@@ -12,7 +19,7 @@ const FIELDS: { key: keyof AppConfig; label: string; type: string; placeholder: 
   { key: 'mcpUrl', label: 'MCP 서버 URL', type: 'url', placeholder: 'http://localhost:3000/mcp' },
   { key: 'mcpToken', label: 'MCP 토큰 (선택)', type: 'password', placeholder: 'MCP_TOKEN 값' },
   { key: 'sttUrl', label: 'OpenRouter STT URL', type: 'url', placeholder: 'https://openrouter.ai/api/v1/audio/transcriptions' },
-  { key: 'sttModel', label: 'STT 모델', type: 'text', placeholder: 'openai/gpt-4o-mini-transcribe' },
+  { key: 'sttModel', label: 'STT 모델', type: 'text', placeholder: 'qwen/qwen-audio-3.1-asr-flash' },
   { key: 'sttApiKey', label: 'OpenRouter API 키', type: 'password', placeholder: 'sk-or-v1-...' },
 ]
 
@@ -55,6 +62,12 @@ export function mountUi(onSave: (cfg: AppConfig) => Promise<void>) {
           <button type="submit">저장</button>
         </form>
       </details>
+
+      <footer class="about">
+        <div>전화서비스 v${APP_VERSION}</div>
+        <div>개발자: ${DEVELOPER.name}</div>
+        <div>${DEVELOPER.repo}</div>
+      </footer>
     </main>
   `
   statusEl = app.querySelector('#status')!
@@ -122,6 +135,7 @@ function injectStyles() {
     label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #8A8A8A; }
     input { font: inherit; color: #FFFFFF; background: rgba(255,255,255,0.08); border: 0; border-radius: 8px; padding: 10px 12px; }
     .note { font-size: 12px; color: #8A8A8A; margin: 0; }
+    .about { font-size: 12px; color: #8A8A8A; text-align: center; line-height: 1.6; padding: 8px 0 16px; }
     button { font: inherit; font-weight: 600; color: #111111; background: #FEF991; border: 0; border-radius: 999px; padding: 12px; }
   `
   const style = document.createElement('style')

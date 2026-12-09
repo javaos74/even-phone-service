@@ -1,3 +1,4 @@
+// 전화서비스 for Even Realities G2 — Charles Kim (github.com/javaos74/even-phone-service)
 import { waitForEvenAppBridge } from '@evenrealities/even_hub_sdk'
 import { PhoneServiceApp } from './app'
 import { loadConfig, saveConfig, type AppConfig } from './config'

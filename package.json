@@ -23,5 +23,18 @@
     "@evenrealities/evenhub-simulator": "^0.9.5",
     "typescript": "^7.0.2",
     "vite": "^8.4.2"
-  }
+  },
+  "author": {
+    "name": "Charles Kim",
+    "url": "https://github.com/javaos74"
+  },
+  "homepage": "https://github.com/javaos74/even-phone-service#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/javaos74/even-phone-service.git"
+  },
+  "bugs": {
+    "url": "https://github.com/javaos74/even-phone-service/issues"
+  },
+  "description": "Even Realities G2용 한국어 음성 전화·문자 앱 (MCP 연동)"
 }

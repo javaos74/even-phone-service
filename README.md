@@ -1,5 +1,9 @@
 # 전화서비스 (Even Realities G2)
 
+- 개발자: Charles Kim
+- 저장소: https://github.com/javaos74/even-phone-service
+- 패키지 ID: `com.charles.phoneservice`
+
 G2 안경에서 한국어 음성으로 주소록 찾기, 전화걸기, 문자 보내기, 문자 검색을 하는 Even Hub 앱입니다.
 휴대폰(Termux)에서 실행되는 MCP 서버 `server.mjs` (`http://localhost:3000/mcp`, Streamable HTTP)를 호출합니다.
 
@@ -35,8 +39,8 @@ Even Hub SDK는 마이크 PCM(16kHz, s16le, mono)만 제공하고 텍스트 변�
 그래서 녹음한 음성을 WAV로 바꿔 [OpenRouter Speech-to-Text API](https://openrouter.ai/docs/guides/overview/multimodal/stt)
 (`POST https://openrouter.ai/api/v1/audio/transcriptions`)에 base64 JSON으로 보내고, `language=ko`로 한국어를 인식합니다.
 
-- 기본 모델: `openai/gpt-4o-mini-transcribe`
-- 다른 모델 예: `openai/gpt-4o-transcribe`(더 정확), `openai/whisper-large-v3-turbo`(저렴), `elevenlabs/scribe-v2`, `deepgram/nova-3`
+- 기본 모델: `qwen/qwen-audio-3.1-asr-flash` (Alibaba 제공)
+- 다른 모델 예: `openai/gpt-4o-mini-transcribe`, `openai/gpt-4o-transcribe`(더 정확), `openai/whisper-large-v3-turbo`(저렴), `elevenlabs/scribe-v2`, `deepgram/nova-3`
 - 모델 목록: `curl https://openrouter.ai/api/v1/audio/transcriptions/models`
 - API 키: https://openrouter.ai/settings/keys 에서 발급해 `.env.local`의 `VITE_STT_API_KEY` 또는 휴대폰 [설정]에 입력
 
