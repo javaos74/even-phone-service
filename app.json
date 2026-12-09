@@ -1,0 +1,20 @@
+{
+  "package_id": "com.charles.phoneservice",
+  "edition": "202601",
+  "name": "전화서비스",
+  "version": "0.1.0",
+  "min_sdk_version": "0.0.16",
+  "entrypoint": "index.html",
+  "permissions": [
+    {
+      "name": "g2-microphone",
+      "desc": "G2 마이크로 음성 명령(이름, 번호, 문자 내용)을 입력받습니다."
+    },
+    {
+      "name": "network",
+      "desc": "휴대폰의 전화/문자 MCP 서버(localhost:3000)와 OpenRouter 음성인식(STT)에 연결합니다.",
+      "whitelist": ["http://localhost:3000", "https://openrouter.ai"]
+    }
+  ],
+  "supported_languages": ["ko"]
+}

@@ -1,0 +1,518 @@
+// 전화서비스 앱의 화면 흐름(메뉴 → 음성 입력 → MCP 호출 → 결과/확인).
+import { AudioInputSource, OsEventTypeList, type EvenAppBridge, type EvenHubEvent } from '@evenrealities/even_hub_sdk'
+import type { AppConfig } from './config'
+import { Glasses, MAX_LIST_ITEMS, truncate } from './glasses'
+import {
+  cleanMessageBody,
+  extractName,
+  extractPhoneNumber,
+  extractSearchQuery,
+  formatPhone,
+  phoneKey,
+  phoneLabel,
+} from './korean'
+import { errorMessage, PhoneMcp, type Contact, type SmsMessage } from './mcp'
+import { transcribeKorean, VoiceRecorder, type RecorderOptions } from './stt'
+import * as ui from './ui'
+
+const APP_TITLE = '전화서비스'
+const MENU = ['1. 주소록 찾기', '2. 전화걸기', '3. 문자 보내기', '4. 문자 검색']
+const HINT_LIST = '탭: 선택 · 두 번 탭: 뒤로'
+
+interface Handlers {
+  onSelect?: (index: number) => void
+  onTap?: () => void
+  onBack?: () => void
+}
+
+interface Recipient {
+  name?: string
+  number: string
+  label?: string
+}
+
+/** 이벤트 타입 읽기. CLICK(0)은 protobuf 에서 생략되므로 envelope 가 있을 때만 기본값 적용 */
+function eventTypeOf(envelope?: { eventType?: OsEventTypeList }): OsEventTypeList | null {
+  if (!envelope) return null
+  return envelope.eventType ?? OsEventTypeList.CLICK_EVENT
+}
+
+export class PhoneServiceApp {
+  private glasses: Glasses
+  private mcp: PhoneMcp
+  private handlers: Handlers = {}
+  private pendingCancel: (() => void) | null = null
+  private recorder: VoiceRecorder | null = null
+  private micOn = false
+  private progressBusy = false
+  private stopped = false
+
+  constructor(
+    private bridge: EvenAppBridge,
+    private config: AppConfig,
+  ) {
+    this.glasses = new Glasses(bridge)
+    this.mcp = new PhoneMcp(config.mcpUrl, config.mcpToken)
+  }
+
+  updateConfig(config: AppConfig) {
+    this.config = config
+    this.mcp.reconfigure(config.mcpUrl, config.mcpToken)
+  }
+
+  // ───────────────────────────── 메인 루프 ─────────────────────────────
+
+  async run() {
+    const flows = [
+      () => this.contactFlow(),
+      () => this.callFlow(),
+      () => this.smsSendFlow(),
+      () => this.smsSearchFlow(),
+    ]
+    while (!this.stopped) {
+      ui.setStatus('idle', '대기 중')
+      const idx = await this.choose(APP_TITLE, MENU, '탭: 선택 · 두 번 탭: 종료', {
+        // 첫 화면에서 두 번 탭 → 시스템 종료 확인 대화상자. 취소하면 그대로 남는다.
+        onBack: () => void this.glasses.run(() => this.bridge.shutDownPageContainer(1)).catch(() => {}),
+      })
+      if (idx === null || this.stopped) continue
+      try {
+        await flows[idx]?.()
+      } catch (err) {
+        console.error(err)
+        ui.setStatus('error', '오류')
+        ui.log(`오류: ${errorMessage(err)}`)
+        await this.message('오류', truncate(errorMessage(err), 300), '탭: 처음으로')
+      }
+    }
+  }
+
+  // ───────────────────────────── 1. 주소록 찾기 ─────────────────────────────
+
+  private async contactFlow() {
+    const header = '주소록 찾기'
+    const spoken = await this.listen(header, '찾을 이름을 말하세요', '사람 이름')
+    if (spoken === null) return
+    const name = extractName(spoken)
+
+    const contacts = await this.busy(header, `"${name}" 검색 중…`, () => this.searchContacts(name))
+    if (contacts.length === 0) {
+      await this.message(header, `"${name}"\n\n일치하는 연락처가 없습니다.`, '탭: 처음으로')
+      return
+    }
+
+    while (true) {
+      const items = contacts.map(c => {
+        const first = c.phones[0]
+        if (!first) return `${c.name}  (번호 없음)`
+        const more = c.phones.length > 1 ? ` 외 ${c.phones.length - 1}` : ''
+        return `${c.name}  ${formatPhone(first.number)}${more}`
+      })
+      const i = await this.choose(`${header}: ${name} (${contacts.length}건)`, items)
+      if (i === null) return
+      const finished = await this.contactDetail(contacts[i])
+      if (finished) return
+    }
+  }
+
+  /** 연락처 상세 → 전화/문자 바로가기. 작업을 끝까지 수행했으면 true */
+  private async contactDetail(c: Contact): Promise<boolean> {
+    if (c.phones.length === 0) {
+      await this.message(c.name, '등록된 전화번호가 없습니다.', '탭: 돌아가기')
+      return false
+    }
+    const actions: { label: string; run: () => Promise<boolean> }[] = []
+    for (const p of c.phones) {
+      const label = phoneLabel(p.label)
+      const suffix = label ? ` (${label})` : ''
+      const target: Recipient = { name: c.name, number: p.number, label }
+      actions.push({ label: `전화 걸기  ${formatPhone(p.number)}${suffix}`, run: () => this.confirmCall(target) })
+      actions.push({ label: `문자 보내기  ${formatPhone(p.number)}${suffix}`, run: () => this.composeSms(target) })
+    }
+    const i = await this.choose(c.name, actions.slice(0, MAX_LIST_ITEMS).map(a => a.label))
+    if (i === null) return false
+    return actions[i].run()
+  }
+
+  // ───────────────────────────── 2. 전화걸기 ─────────────────────────────
+
+  private async callFlow() {
+    const target = await this.pickRecipient('전화걸기', '누구에게 전화할까요?\n이름 또는 전화번호를 말하세요')
+    if (target) await this.confirmCall(target)
+  }
+
+  private async confirmCall(target: Recipient): Promise<boolean> {
+    const header = '전화걸기'
+    // 서버의 2단계 확인 규칙: confirm=false 로 번호 확인 → 사용자 승인 → confirm=true
+    const preview = await this.busy(header, '번호 확인 중…', () => this.mcp.makeCall(target.number, false))
+    const number = preview.phoneNumber || target.number
+    const who = target.name ? `${target.name}\n` : ''
+    const ok = await this.message(header, `${who}${formatPhone(number)}\n\n이 번호로 전화를 걸까요?`, '탭: 전화 걸기 · 두 번 탭: 취소')
+    if (!ok) return false
+
+    const result = await this.busy(header, '전화 거는 중…', () => this.mcp.makeCall(number, true))
+    ui.log(`전화 발신: ${target.name ?? ''} ${formatPhone(number)} (${result.status})`)
+    await this.message(header, `${who}${formatPhone(number)}\n\n전화를 걸었습니다.\n휴대폰에서 통화를 진행하세요.`, '탭: 처음으로')
+    return true
+  }
+
+  // ───────────────────────────── 3. 문자 보내기 ─────────────────────────────
+
+  private async smsSendFlow() {
+    const target = await this.pickRecipient('문자 보내기', '누구에게 보낼까요?\n이름 또는 전화번호를 말하세요')
+    if (target) await this.composeSms(target)
+  }
+
+  private async composeSms(target: Recipient): Promise<boolean> {
+    const header = '문자 보내기'
+    const who = target.name ? `${target.name} (${formatPhone(target.number)})` : formatPhone(target.number)
+
+    while (true) {
+      const spoken = await this.listen(header, `받는 사람: ${who}\n보낼 내용을 말하세요`, '문자 메시지 내용', {
+        silenceMs: 1800,
+        maxMs: 30_000,
+      })
+      if (spoken === null) return false
+      const body = cleanMessageBody(spoken)
+
+      const preview = await this.busy(header, '내용 확인 중…', () => this.mcp.sendSms(target.number, body, false))
+      const to = preview.to || target.number
+      const shownWho = target.name ? `${target.name} (${formatPhone(to)})` : formatPhone(to)
+
+      const seen = await this.message(header, `받는 사람: ${shownWho}\n\n${body}`, '탭: 다음 · 두 번 탭: 취소')
+      if (!seen) return false
+
+      const choice = await this.choose(`${header}: ${shownWho}`, ['보내기', '다시 말하기', '취소'])
+      if (choice === 1) continue
+      if (choice !== 0) return false
+
+      const result = await this.busy(header, '보내는 중…', () => this.mcp.sendSms(to, body, true))
+      ui.log(`문자 발송: ${shownWho} "${truncate(body, 30)}" (${result.status})`)
+      await this.message(header, `받는 사람: ${shownWho}\n\n문자를 보냈습니다.`, '탭: 처음으로')
+      return true
+    }
+  }
+
+  // ───────────────────────────── 4. 문자 검색 ─────────────────────────────
+
+  private async smsSearchFlow() {
+    const header = '문자 검색'
+    const spoken = await this.listen(header, '검색할 단어나\n보낸 사람 이름을 말하세요', '문자 검색어 또는 사람 이름')
+    if (spoken === null) return
+
+    const number = extractPhoneNumber(spoken)
+    const query = number ?? extractSearchQuery(spoken)
+
+    const { messages, names } = await this.busy(header, `"${query}" 검색 중…`, async () => {
+      const names = new Map<string, string>()
+      const found: SmsMessage[] = []
+
+      if (number) {
+        found.push(...(await this.mcp.searchSms({ phoneNumber: number })))
+      } else {
+        // 키워드(본문) 검색 + 같은 이름의 연락처가 있으면 그 번호로도 검색
+        found.push(...(await this.mcp.searchSms({ query })))
+        const contacts = await this.searchContacts(query, 5).catch(() => [] as Contact[])
+        const numbers = contacts.flatMap(c => c.phones.map(p => ({ name: c.name, number: p.number }))).slice(0, 5)
+        for (const n of numbers) {
+          names.set(phoneKey(n.number), n.name)
+          found.push(...(await this.mcp.searchSms({ phoneNumber: n.number })))
+        }
+      }
+
+      const seen = new Set<string>()
+      const unique = found.filter(m => {
+        const k = `${phoneKey(m.number)}|${m.received}|${m.body}`
+        if (seen.has(k)) return false
+        seen.add(k)
+        return true
+      })
+      unique.sort((a, b) => String(b.received).localeCompare(String(a.received)))
+      return { messages: unique.slice(0, MAX_LIST_ITEMS), names }
+    })
+
+    if (messages.length === 0) {
+      await this.message(header, `"${query}"\n\n검색된 문자가 없습니다.`, '탭: 처음으로')
+      return
+    }
+
+    const whoOf = (m: SmsMessage) => names.get(phoneKey(m.number)) ?? formatPhone(m.number || '알 수 없음')
+    while (true) {
+      const items = messages.map(m => `${shortDate(m.received)} ${whoOf(m)}: ${m.body.replace(/\s+/g, ' ')}`)
+      const i = await this.choose(`${header}: ${query} (${messages.length}건)`, items)
+      if (i === null) return
+      const m = messages[i]
+      const dir = m.box === 'sent' ? '보낸 문자' : '받은 문자'
+      await this.message(header, `${dir} · ${whoOf(m)}\n${m.received}\n\n${m.body}`, '탭: 목록으로')
+    }
+  }
+
+  // ───────────────────────────── 공통 단계 ─────────────────────────────
+
+  /** 음성으로 받는 사람을 정한다(번호 직접 말하기 또는 연락처 검색 후 선택). */
+  private async pickRecipient(header: string, prompt: string): Promise<Recipient | null> {
+    while (true) {
+      const spoken = await this.listen(header, prompt, '사람 이름 또는 전화번호')
+      if (spoken === null) return null
+
+      const number = extractPhoneNumber(spoken)
+      if (number) return { number }
+
+      const name = extractName(spoken)
+      const contacts = await this.busy(header, `"${name}" 검색 중…`, () => this.searchContacts(name))
+      const options: Recipient[] = contacts.flatMap(c =>
+        c.phones.map(p => ({ name: c.name, number: p.number, label: phoneLabel(p.label) })),
+      )
+
+      if (options.length === 0) {
+        const retry = await this.message(header, `"${name}"\n\n전화번호가 있는 연락처를 찾지 못했습니다.`, '탭: 다시 말하기 · 두 번 탭: 취소')
+        if (!retry) return null
+        continue
+      }
+      if (options.length === 1) return options[0]
+
+      const items = options.map(o => `${o.name}  ${formatPhone(o.number)}${o.label ? ` (${o.label})` : ''}`)
+      const i = await this.choose(`${header}: ${name}`, items)
+      if (i === null) return null
+      return options[i]
+    }
+  }
+
+  private async searchContacts(name: string, limit = 10): Promise<Contact[]> {
+    let contacts = await this.mcp.findContact(name, limit)
+    // STT 가 "홍 길동"처럼 띄어 쓴 경우 공백 없이 다시 검색
+    if (contacts.length === 0 && /\s/.test(name)) {
+      contacts = await this.mcp.findContact(name.replace(/\s+/g, ''), limit)
+    }
+    return contacts
+  }
+
+  /**
+   * 음성 입력 1회. 인식된 문장을 반환하고, 사용자가 취소(두 번 탭)하면 null.
+   * 인식 실패 시 재시도 화면을 보여준다.
+   */
+  private async listen(header: string, prompt: string, hint: string, opts: RecorderOptions = {}): Promise<string | null> {
+    if (!this.config.sttApiKey) {
+      await this.message(header, 'OpenRouter API 키가 없습니다.\n휴대폰 앱의 [설정]에서 입력하세요.', '탭: 처음으로')
+      return null
+    }
+
+    while (true) {
+      const rec = await this.record(header, prompt, opts)
+      if (!rec) return null
+
+      if (!rec.hadSpeech) {
+        const retry = await this.message(header, '음성이 감지되지 않았습니다.', '탭: 다시 말하기 · 두 번 탭: 취소')
+        if (!retry) return null
+        continue
+      }
+
+      let text = ''
+      try {
+        text = await this.busy(header, '인식 중…', () =>
+          transcribeKorean(rec.pcm, { url: this.config.sttUrl, model: this.config.sttModel, apiKey: this.config.sttApiKey }, hint),
+        )
+      } catch (err) {
+        ui.log(`STT 오류: ${errorMessage(err)}`)
+        const retry = await this.message(header, `음성인식 실패\n${truncate(errorMessage(err), 200)}`, '탭: 다시 말하기 · 두 번 탭: 취소')
+        if (!retry) return null
+        continue
+      }
+
+      if (!text) {
+        const retry = await this.message(header, '말씀을 알아듣지 못했습니다.', '탭: 다시 말하기 · 두 번 탭: 취소')
+        if (!retry) return null
+        continue
+      }
+      ui.log(`인식: ${text}`)
+      return text
+    }
+  }
+
+  /** 마이크를 켜고 발화가 끝날 때까지 녹음. 취소 시 null */
+  private async record(header: string, prompt: string, opts: RecorderOptions) {
+    this.cancelPending()
+    const base = `${prompt}\n\n`
+    const footer = '말을 멈추면 자동 인식 · 탭: 바로 인식 · 두 번 탭: 취소'
+    if (!(await this.glasses.showText(header, `${base}● 듣는 중…`, footer))) throw new Error('화면 표시 실패')
+    ui.setMirror(`[${header}]\n${base}● 듣는 중…`)
+    ui.setStatus('listening', '듣는 중')
+
+    const recorder = new VoiceRecorder({
+      ...opts,
+      onProgress: p => this.showLevel(base, p.level, p.elapsedMs, p.speaking),
+    })
+    this.recorder = recorder
+    this.handlers = {
+      onTap: () => recorder.stop('manual'),
+      onBack: () => recorder.stop('cancel'),
+    }
+    this.pendingCancel = () => recorder.stop('cancel')
+
+    try {
+      await this.setMic(true)
+    } catch (err) {
+      recorder.stop('cancel')
+      this.recorder = null
+      throw new Error(`마이크를 켤 수 없습니다: ${errorMessage(err)}`)
+    }
+
+    const rec = await recorder.result
+    this.recorder = null
+    this.handlers = {}
+    this.pendingCancel = null
+    await this.setMic(false).catch(() => {})
+    ui.setStatus('working', '처리 중')
+    return rec.reason === 'cancel' ? null : rec
+  }
+
+  private showLevel(base: string, level: number, elapsedMs: number, speaking: boolean) {
+    // 이전 갱신이 끝나지 않았으면 건너뜀(BLE 큐 적체 방지)
+    if (this.progressBusy) return
+    this.progressBusy = true
+    const filled = Math.max(0, Math.min(12, Math.round((Math.log10(Math.max(level, 1)) - 2) * 6)))
+    const bar = '━'.repeat(filled) + '─'.repeat(12 - filled)
+    const sec = Math.floor(elapsedMs / 1000)
+    void this.glasses
+      .updateBody(`${base}${speaking ? '●' : '○'} 듣는 중  ${bar}  ${sec}초`)
+      .finally(() => (this.progressBusy = false))
+  }
+
+  private async setMic(on: boolean) {
+    if (this.micOn === on) return
+    if (on) {
+      // 안경 마이크: createStartUpPageContainer 성공 이후에만 사용 가능
+      await this.glasses.run(() => this.bridge.audioControl(true, AudioInputSource.Glasses))
+      this.micOn = true
+    } else {
+      this.micOn = false
+      await this.glasses.run(() => this.bridge.audioControl(false))
+    }
+  }
+
+  /** 진행 중 화면을 표시하고 작업을 실행 */
+  private async busy<T>(header: string, text: string, fn: () => Promise<T>): Promise<T> {
+    this.cancelPending()
+    this.handlers = {}
+    ui.setStatus('working', '처리 중')
+    ui.setMirror(`[${header}]\n${text}`)
+    await this.glasses.showText(header, text, ' ')
+    return fn()
+  }
+
+  /** 리스트 선택. 두 번 탭(뒤로)이면 null */
+  private choose(header: string, items: string[], footer = HINT_LIST, override: Handlers = {}): Promise<number | null> {
+    this.cancelPending()
+    return new Promise(resolve => {
+      let done = false
+      const finish = (v: number | null) => {
+        if (done) return
+        done = true
+        this.handlers = {}
+        this.pendingCancel = null
+        resolve(v)
+      }
+      this.pendingCancel = () => finish(null)
+      ui.setMirror(`[${header}]\n${items.map(i => `· ${i}`).join('\n')}`)
+      void this.glasses.showList(header, items, footer).then(ok => {
+        if (done) return
+        if (!ok) {
+          console.error('리스트 화면 표시 실패')
+          ui.setStatus('error', '화면 표시 실패')
+        }
+        this.handlers = {
+          onSelect: i => finish(Math.min(Math.max(i, 0), items.length - 1)),
+          onBack: () => finish(null),
+          ...override,
+        }
+      })
+    })
+  }
+
+  /** 텍스트 안내 화면. 탭 → true, 두 번 탭 → false */
+  private message(header: string, body: string, footer: string): Promise<boolean> {
+    this.cancelPending()
+    return new Promise(resolve => {
+      let done = false
+      const finish = (v: boolean) => {
+        if (done) return
+        done = true
+        this.handlers = {}
+        this.pendingCancel = null
+        resolve(v)
+      }
+      this.pendingCancel = () => finish(false)
+      ui.setMirror(`[${header}]\n${body}\n\n(${footer})`)
+      void this.glasses.showText(header, body, footer).then(() => {
+        if (done) return
+        this.handlers = { onTap: () => finish(true), onBack: () => finish(false) }
+      })
+    })
+  }
+
+  private cancelPending() {
+    const c = this.pendingCancel
+    this.pendingCancel = null
+    c?.()
+  }
+
+  // ───────────────────────────── 이벤트 처리 ─────────────────────────────
+
+  handleEvent(event: EvenHubEvent) {
+    const pcm = event.audioEvent?.audioPcm
+    if (pcm) this.recorder?.push(pcm)
+
+    const sysType = eventTypeOf(event.sysEvent)
+    const textType = eventTypeOf(event.textEvent)
+    const listType = eventTypeOf(event.listEvent)
+
+    if (sysType === OsEventTypeList.SYSTEM_EXIT_EVENT || sysType === OsEventTypeList.ABNORMAL_EXIT_EVENT) {
+      this.shutdown()
+      return
+    }
+    if (sysType === OsEventTypeList.FOREGROUND_EXIT_EVENT) {
+      // 백그라운드로 가면 녹음 취소(마이크가 켜진 채 남지 않도록)
+      this.recorder?.stop('cancel')
+      return
+    }
+
+    if (
+      sysType === OsEventTypeList.DOUBLE_CLICK_EVENT ||
+      textType === OsEventTypeList.DOUBLE_CLICK_EVENT ||
+      listType === OsEventTypeList.DOUBLE_CLICK_EVENT
+    ) {
+      this.handlers.onBack?.()
+      return
+    }
+
+    if (event.listEvent && listType === OsEventTypeList.CLICK_EVENT) {
+      this.handlers.onSelect?.(event.listEvent.currentSelectItemIndex ?? 0)
+      return
+    }
+
+    if (sysType === OsEventTypeList.CLICK_EVENT || textType === OsEventTypeList.CLICK_EVENT) {
+      this.handlers.onTap?.()
+    }
+  }
+
+  shutdown() {
+    if (this.stopped) return
+    this.stopped = true
+    this.recorder?.stop('cancel')
+    this.cancelPending()
+    if (this.micOn) {
+      this.micOn = false
+      void this.bridge.audioControl(false)
+    }
+    void this.mcp.close()
+  }
+}
+
+/** "2024-05-01 13:45" → "05/01" (오늘이면 시:분) */
+function shortDate(received: string): string {
+  const m = /(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(received ?? '')
+  if (!m) return ''
+  const now = new Date()
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+  return `${m[1]}-${m[2]}-${m[3]}` === today ? `${m[4]}:${m[5]}` : `${m[2]}/${m[3]}`
+}

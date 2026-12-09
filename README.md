@@ -1,0 +1,66 @@
+# 전화서비스 (Even Realities G2)
+
+G2 안경에서 한국어 음성으로 주소록 찾기, 전화걸기, 문자 보내기, 문자 검색을 하는 Even Hub 앱입니다.
+휴대폰(Termux)에서 실행되는 MCP 서버 `server.mjs` (`http://localhost:3000/mcp`, Streamable HTTP)를 호출합니다.
+
+## 구조
+
+| 파일 | 역할 |
+|---|---|
+| `src/main.ts` | 브리지 초기화, 설정 로드, 이벤트 연결 |
+| `src/app.ts` | 메뉴와 각 기능의 화면 흐름, 입력 이벤트 처리 |
+| `src/glasses.ts` | 576x288 화면 구성(머리말/목록·본문/안내), 브리지 호출 직렬화 |
+| `src/stt.ts` | G2 마이크 PCM 수집, 무음 감지로 발화 종료, WAV 변환, OpenRouter로 한국어 전사 |
+| `src/korean.ts` | 인식 문장에서 이름·전화번호·검색어 추출("홍길동에게 전화해줘" → 홍길동, "공일공 일이삼사…" → 010…) |
+| `src/mcp.ts` | MCP 클라이언트(`find_contact`, `search_sms`, `make_call`, `send_sms`) |
+| `src/ui.ts` | 휴대폰 화면(상태, 안경 화면 미러, 기록, 설정) |
+| `server.mjs` | MCP 서버(Termux). WebView 호출을 위해 CORS 처리를 추가함 |
+
+## 사용 흐름 (안경)
+
+- 첫 화면: 목록에서 메뉴를 탭으로 선택, 두 번 탭하면 종료 확인.
+- 음성 입력 화면: 말을 멈추면 자동 인식, 탭하면 바로 인식, 두 번 탭하면 취소.
+- 하위 화면에서 두 번 탭하면 뒤로 갑니다.
+
+1. **주소록 찾기**: 이름을 말함 → 결과 목록 → 연락처 선택 → 번호별 "전화 걸기 / 문자 보내기".
+2. **전화걸기**: 이름이나 번호를 말함 → (여러 개면 선택) → 확인 화면에서 탭하면 발신.
+3. **문자 보내기**: 받는 사람을 말함 → 내용을 말함 → 미리보기 → 보내기 / 다시 말하기 / 취소.
+4. **문자 검색**: 단어나 보낸 사람 이름을 말함 → 본문 검색 결과와 그 이름의 연락처 번호로 온 문자를 합쳐 최신순 목록 → 선택하면 전문.
+
+전화와 문자는 서버의 2단계 규칙을 따릅니다. 먼저 `confirm=false`로 호출해 정규화된 번호를 받고, 사용자가 안경에서 승인하면 `confirm=true`로 다시 호출합니다.
+
+## 음성인식(STT): OpenRouter
+
+Even Hub SDK는 마이크 PCM(16kHz, s16le, mono)만 제공하고 텍스트 변환은 하지 않습니다.
+그래서 녹음한 음성을 WAV로 바꿔 [OpenRouter Speech-to-Text API](https://openrouter.ai/docs/guides/overview/multimodal/stt)
+(`POST https://openrouter.ai/api/v1/audio/transcriptions`)에 base64 JSON으로 보내고, `language=ko`로 한국어를 인식합니다.
+
+- 기본 모델: `openai/gpt-4o-mini-transcribe`
+- 다른 모델 예: `openai/gpt-4o-transcribe`(더 정확), `openai/whisper-large-v3-turbo`(저렴), `elevenlabs/scribe-v2`, `deepgram/nova-3`
+- 모델 목록: `curl https://openrouter.ai/api/v1/audio/transcriptions/models`
+- API 키: https://openrouter.ai/settings/keys 에서 발급해 `.env.local`의 `VITE_STT_API_KEY` 또는 휴대폰 [설정]에 입력
+
+## 실행
+
+```bash
+npm install
+cp .env.example .env.local   # OpenRouter API 키 입력 (또는 앱 실행 후 휴대폰 화면 [설정]에서 입력)
+npm run dev                  # http://<PC IP>:5173
+npx evenhub qr --url http://<PC IP>:5173   # Even App에서 QR 스캔 → 실제 안경에서 실행
+```
+
+휴대폰 Termux에서는 MCP 서버를 실행합니다(express, zod, @modelcontextprotocol/sdk, jq, Termux:API 필요).
+
+```bash
+node server.mjs              # MCP_TOKEN=... 을 지정했다면 앱 설정에도 같은 토큰 입력
+```
+
+앱은 휴대폰 WebView에서 동작하므로 `localhost:3000`은 휴대폰의 Termux 서버를 가리킵니다.
+PC 시뮬레이터(`npm run simulate`)에서는 PC의 localhost를 가리키므로 PC에서 서버를 띄워야 하고, 마이크 입력은 실제 안경에서만 확인할 수 있습니다.
+
+배포 패키지: `npm run pack` → `out.ehpk`
+
+## 주의
+
+- `app.json`의 `network` whitelist에는 `http://localhost:3000`, `https://openrouter.ai`가 있습니다. 설정에서 다른 호스트로 바꾸면 whitelist에도 추가해야 합니다.
+- `.env.local`에 넣은 OpenRouter 키는 빌드 결과물에 포함됩니다. `.ehpk`를 다른 사람에게 배포할 때는 키를 비워 두고 휴대폰 [설정]에서 입력하세요(SDK 로컬 저장소에 저장됨).
