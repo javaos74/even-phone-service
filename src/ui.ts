@@ -15,12 +15,16 @@ let mirrorEl: HTMLPreElement
 let logEl: HTMLUListElement
 let form: HTMLFormElement
 
-const FIELDS: { key: keyof AppConfig; label: string; type: string; placeholder: string }[] = [
+type FieldKey = Exclude<keyof AppConfig, 'nluUrl' | 'nluModel'>
+
+const FIELDS: { key: FieldKey; label: string; type: string; placeholder: string }[] = [
   { key: 'mcpUrl', label: 'MCP 서버 URL', type: 'url', placeholder: 'http://localhost:3000/mcp' },
   { key: 'mcpToken', label: 'MCP 토큰 (선택)', type: 'password', placeholder: 'MCP_TOKEN 값' },
   { key: 'sttUrl', label: 'OpenRouter STT URL', type: 'url', placeholder: 'https://openrouter.ai/api/v1/audio/transcriptions' },
   { key: 'sttModel', label: 'STT 모델', type: 'text', placeholder: 'qwen/qwen-audio-3.1-asr-flash' },
   { key: 'sttApiKey', label: 'OpenRouter API 키', type: 'password', placeholder: 'sk-or-v1-...' },
+  // 말로 하기: URL·배포 이름은 빌드 시 .env.local 값을 쓰고, 키만 여기서 입력받는다
+  { key: 'nluApiKey', label: 'Azure OpenAI API 키 (말로 하기)', type: 'password', placeholder: 'api-key' },
 ]
 
 export function mountUi(onSave: (cfg: AppConfig) => Promise<void>) {
@@ -41,6 +45,7 @@ export function mountUi(onSave: (cfg: AppConfig) => Promise<void>) {
         <h2>사용 방법</h2>
         <ol class="help">
           <li>안경에서 메뉴를 선택(탭)합니다.</li>
+          <li>[0. 말로 하기]에서는 한 문장으로 말합니다. 예) "고운에게 6시 반쯤 도착한다고 문자 보내줘" → 다듬은 내용을 확인한 뒤 보냅니다.</li>
           <li>안내가 나오면 한국어로 말합니다. 말을 멈추면 자동으로 인식합니다(탭하면 바로 인식).</li>
           <li>목록에서 항목을 고르고, 확인 화면에서 탭하면 실행됩니다.</li>
           <li>두 번 탭: 뒤로 / 첫 화면에서는 종료.</li>
@@ -78,6 +83,7 @@ export function mountUi(onSave: (cfg: AppConfig) => Promise<void>) {
   form.addEventListener('submit', async e => {
     e.preventDefault()
     const data = new FormData(form)
+    // 화면에 없는 항목(nluUrl, nluModel)은 loadConfig 에서 빌드 기본값으로 채워진다
     const cfg = Object.fromEntries(FIELDS.map(f => [f.key, String(data.get(f.key) ?? '').trim()])) as unknown as AppConfig
     await onSave(cfg)
   })

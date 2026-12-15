@@ -6,9 +6,16 @@ export interface AppConfig {
   sttUrl: string
   sttModel: string
   sttApiKey: string
+  // "말로 하기" 자연어 해석(Azure OpenAI Responses API)
+  nluUrl: string
+  nluModel: string
+  nluApiKey: string
 }
 
 const STORAGE_KEY = 'phoneservice.config'
+
+/** 저장된 설정을 무시하고 항상 빌드 기본값을 쓰는 항목 */
+const BUILD_ONLY_KEYS: (keyof AppConfig)[] = ['nluUrl', 'nluModel']
 
 export const DEFAULT_CONFIG: AppConfig = {
   mcpUrl: import.meta.env.VITE_MCP_URL || 'http://localhost:3000/mcp',
@@ -17,6 +24,11 @@ export const DEFAULT_CONFIG: AppConfig = {
   sttUrl: import.meta.env.VITE_STT_URL || 'https://openrouter.ai/api/v1/audio/transcriptions',
   sttModel: import.meta.env.VITE_STT_MODEL || 'qwen/qwen-audio-3.1-asr-flash',
   sttApiKey: import.meta.env.VITE_STT_API_KEY || '',
+  // 예: https://<리소스>.openai.azure.com/openai/v1 (모델 = 배포 이름)
+  //     또는 전체 URL https://<리소스>.openai.azure.com/openai/v1/responses
+  nluUrl: import.meta.env.VITE_NLU_URL || '',
+  nluModel: import.meta.env.VITE_NLU_MODEL || '',
+  nluApiKey: import.meta.env.VITE_NLU_API_KEY || '',
 }
 
 // 브라우저 localStorage 는 Even App WebView 에서 유지가 보장되지 않으므로
@@ -34,6 +46,8 @@ export async function loadConfig(bridge: EvenAppBridge): Promise<AppConfig> {
     }
     const merged = { ...DEFAULT_CONFIG }
     for (const key of Object.keys(merged) as (keyof AppConfig)[]) {
+      // Azure OpenAI URL·배포 이름은 설정 화면에서 바꾸지 않고 항상 빌드 값(.env.local)을 따른다
+      if (BUILD_ONLY_KEYS.includes(key)) continue
       const v = saved[key]
       if (typeof v === 'string' && v.trim() !== '') merged[key] = v.trim()
     }

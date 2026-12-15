@@ -11,12 +11,13 @@ import {
   phoneKey,
   phoneLabel,
 } from './korean'
+import { nluConfigured, parseCommand, polishMessage, type NluSettings, type ParsedCommand } from './intent'
 import { errorMessage, PhoneMcp, type Contact, type SmsMessage } from './mcp'
 import { transcribeKorean, VoiceRecorder, type RecorderOptions } from './stt'
 import * as ui from './ui'
 
 const APP_TITLE = '전화서비스'
-const MENU = ['1. 주소록 찾기', '2. 전화걸기', '3. 문자 보내기', '4. 문자 검색']
+const MENU = ['0. 말로 하기', '1. 주소록 찾기', '2. 전화걸기', '3. 문자 보내기', '4. 문자 검색']
 const HINT_LIST = '탭: 선택 · 두 번 탭: 뒤로'
 
 interface Handlers {
@@ -29,6 +30,13 @@ interface Recipient {
   name?: string
   number: string
   label?: string
+}
+
+interface ComposeOptions {
+  /** 미리 채운 본문(말로 하기에서 LLM 이 다듬은 내용). 있으면 첫 단계의 음성 입력을 건너뛴다 */
+  initialBody?: string
+  /** 다시 말하기 할 때 LLM 으로 본문을 다듬을지 */
+  polish?: boolean
 }
 
 /** 이벤트 타입 읽기. CLICK(0)은 protobuf 에서 생략되므로 envelope 가 있을 때만 기본값 적용 */
@@ -64,6 +72,7 @@ export class PhoneServiceApp {
 
   async run() {
     const flows = [
+      () => this.commandFlow(),
       () => this.contactFlow(),
       () => this.callFlow(),
       () => this.smsSendFlow(),
@@ -89,11 +98,14 @@ export class PhoneServiceApp {
 
   // ───────────────────────────── 1. 주소록 찾기 ─────────────────────────────
 
-  private async contactFlow() {
+  private async contactFlow(givenName?: string) {
     const header = '주소록 찾기'
-    const spoken = await this.listen(header, '찾을 이름을 말하세요', '사람 이름')
-    if (spoken === null) return
-    const name = extractName(spoken)
+    let name = givenName?.trim() ?? ''
+    if (!name) {
+      const spoken = await this.listen(header, '찾을 이름을 말하세요', '사람 이름')
+      if (spoken === null) return
+      name = extractName(spoken)
+    }
 
     const contacts = await this.busy(header, `"${name}" 검색 중…`, () => this.searchContacts(name))
     if (contacts.length === 0) {
@@ -163,17 +175,30 @@ export class PhoneServiceApp {
     if (target) await this.composeSms(target)
   }
 
-  private async composeSms(target: Recipient): Promise<boolean> {
+  private async composeSms(target: Recipient, opts: ComposeOptions = {}): Promise<boolean> {
     const header = '문자 보내기'
     const who = target.name ? `${target.name} (${formatPhone(target.number)})` : formatPhone(target.number)
+    let prefilled = opts.initialBody?.trim() || ''
 
     while (true) {
-      const spoken = await this.listen(header, `받는 사람: ${who}\n보낼 내용을 말하세요`, '문자 메시지 내용', {
-        silenceMs: 1800,
-        maxMs: 30_000,
-      })
-      if (spoken === null) return false
-      const body = cleanMessageBody(spoken)
+      let body = prefilled
+      prefilled = ''
+      if (!body) {
+        const spoken = await this.listen(header, `받는 사람: ${who}\n보낼 내용을 말하세요`, '문자 메시지 내용', {
+          silenceMs: 1800,
+          maxMs: 30_000,
+        })
+        if (spoken === null) return false
+        body = cleanMessageBody(spoken)
+        if (opts.polish && nluConfigured(this.nlu)) {
+          const raw = body
+          body = await this.busy(header, '문장 다듬는 중…', () => polishMessage(raw, this.nlu)).catch(err => {
+            ui.log(`다듬기 실패, 원문 사용: ${errorMessage(err)}`)
+            return raw
+          })
+          if (body !== raw) ui.log(`다듬은 문자: ${body}`)
+        }
+      }
 
       const preview = await this.busy(header, '내용 확인 중…', () => this.mcp.sendSms(target.number, body, false))
       const to = preview.to || target.number
@@ -195,13 +220,17 @@ export class PhoneServiceApp {
 
   // ───────────────────────────── 4. 문자 검색 ─────────────────────────────
 
-  private async smsSearchFlow() {
+  private async smsSearchFlow(given?: string) {
     const header = '문자 검색'
-    const spoken = await this.listen(header, '검색할 단어나\n보낸 사람 이름을 말하세요', '문자 검색어 또는 사람 이름')
-    if (spoken === null) return
+    let spoken = given?.trim() ?? ''
+    if (!spoken) {
+      const heard = await this.listen(header, '검색할 단어나\n보낸 사람 이름을 말하세요', '문자 검색어 또는 사람 이름')
+      if (heard === null) return
+      spoken = heard
+    }
 
     const number = extractPhoneNumber(spoken)
-    const query = number ?? extractSearchQuery(spoken)
+    const query = number ?? (given ? spoken : extractSearchQuery(spoken))
 
     const { messages, names } = await this.busy(header, `"${query}" 검색 중…`, async () => {
       const names = new Map<string, string>()
@@ -258,24 +287,102 @@ export class PhoneServiceApp {
       const number = extractPhoneNumber(spoken)
       if (number) return { number }
 
-      const name = extractName(spoken)
-      const contacts = await this.busy(header, `"${name}" 검색 중…`, () => this.searchContacts(name))
-      const options: Recipient[] = contacts.flatMap(c =>
-        c.phones.map(p => ({ name: c.name, number: p.number, label: phoneLabel(p.label) })),
-      )
+      const found = await this.findRecipient(header, extractName(spoken))
+      if (found !== undefined) return found
+    }
+  }
 
-      if (options.length === 0) {
-        const retry = await this.message(header, `"${name}"\n\n전화번호가 있는 연락처를 찾지 못했습니다.`, '탭: 다시 말하기 · 두 번 탭: 취소')
-        if (!retry) return null
+  /**
+   * 이름으로 받는 사람 찾기. 하나면 바로, 여러 개면 목록에서 선택.
+   * 선택/취소 결과(Recipient | null)를 반환하고, 못 찾아서 다시 말하기를 고르면 undefined.
+   */
+  private async findRecipient(header: string, name: string): Promise<Recipient | null | undefined> {
+    const contacts = await this.busy(header, `"${name}" 검색 중…`, () => this.searchContacts(name))
+    const options: Recipient[] = contacts.flatMap(c =>
+      c.phones.map(p => ({ name: c.name, number: p.number, label: phoneLabel(p.label) })),
+    )
+
+    if (options.length === 0) {
+      const retry = await this.message(header, `"${name}"\n\n전화번호가 있는 연락처를 찾지 못했습니다.`, '탭: 다시 말하기 · 두 번 탭: 취소')
+      return retry ? undefined : null
+    }
+    if (options.length === 1) return options[0]
+
+    const items = options.map(o => `${o.name}  ${formatPhone(o.number)}${o.label ? ` (${o.label})` : ''}`)
+    const i = await this.choose(`${header}: ${name}`, items)
+    return i === null ? null : options[i]
+  }
+
+  // ───────────────────────────── 0. 말로 하기 ─────────────────────────────
+
+  private get nlu(): NluSettings {
+    return { url: this.config.nluUrl, model: this.config.nluModel, apiKey: this.config.nluApiKey }
+  }
+
+  /** 자연어 한 문장 → 동작 해석 → 기존 흐름으로 연결. 실제 발신/발송은 항상 안경에서 확인 후 실행 */
+  private async commandFlow() {
+    const header = '말로 하기'
+    while (true) {
+      const spoken = await this.listen(
+        header,
+        '무엇을 할까요?\n예) 고운에게 6시 반쯤 도착한다고 문자 보내줘',
+        '전화, 문자 보내기, 연락처 찾기, 문자 검색 요청',
+        { silenceMs: 1800, maxMs: 30_000 },
+      )
+      if (spoken === null) return
+
+      const cmd = await this.busy(header, '요청 이해하는 중…', () =>
+        parseCommand(spoken, this.nlu, reason => ui.log(`LLM 사용 불가, 규칙 기반 해석: ${reason}`)),
+      )
+      ui.log(`해석(${cmd.source}): ${describeCommand(cmd)}`)
+
+      if (cmd.action === 'unknown') {
+        const retry = await this.message(
+          header,
+          `"${truncate(spoken, 80)}"\n\n요청을 이해하지 못했습니다.\n전화, 문자, 연락처 찾기, 문자 검색을 말해 주세요.`,
+          '탭: 다시 말하기 · 두 번 탭: 취소',
+        )
+        if (!retry) return
         continue
       }
-      if (options.length === 1) return options[0]
-
-      const items = options.map(o => `${o.name}  ${formatPhone(o.number)}${o.label ? ` (${o.label})` : ''}`)
-      const i = await this.choose(`${header}: ${name}`, items)
-      if (i === null) return null
-      return options[i]
+      await this.runCommand(cmd)
+      return
     }
+  }
+
+  private async runCommand(cmd: ParsedCommand) {
+    switch (cmd.action) {
+      case 'find_contact':
+        if (cmd.recipient) return this.contactFlow(cmd.recipient)
+        return this.contactFlow()
+
+      case 'search_sms':
+        return this.smsSearchFlow(cmd.query || cmd.recipient || cmd.phoneNumber)
+
+      case 'call': {
+        const target = await this.resolveTarget('전화걸기', cmd, '누구에게 전화할까요?')
+        if (target) await this.confirmCall(target)
+        return
+      }
+
+      case 'sms': {
+        const target = await this.resolveTarget('문자 보내기', cmd, '누구에게 보낼까요?')
+        // 말로 하기에서는 다듬은 본문을 미리보기로 보여주고, 다시 말하기도 다듬어서 보여준다
+        if (target) await this.composeSms(target, { initialBody: cmd.message, polish: true })
+        return
+      }
+    }
+  }
+
+  /** 해석된 이름/번호로 받는 사람 확정. 없거나 못 찾으면 음성으로 다시 묻는다 */
+  private async resolveTarget(header: string, cmd: ParsedCommand, ask: string): Promise<Recipient | null> {
+    const number = cmd.phoneNumber && /^\+?\d{3,15}$/.test(cmd.phoneNumber) ? cmd.phoneNumber : null
+    if (number) return { number }
+    if (cmd.recipient) {
+      const found = await this.findRecipient(header, cmd.recipient)
+      if (found !== undefined) return found
+    }
+    return this.pickRecipient(header, `${ask}\n이름 또는 전화번호를 말하세요`)
   }
 
   private async searchContacts(name: string, limit = 10): Promise<Contact[]> {
@@ -515,4 +622,14 @@ function shortDate(received: string): string {
   const now = new Date()
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
   return `${m[1]}-${m[2]}-${m[3]}` === today ? `${m[4]}:${m[5]}` : `${m[2]}/${m[3]}`
+}
+
+/** 기록용 해석 결과 요약 */
+function describeCommand(c: ParsedCommand): string {
+  const parts: string[] = [c.action]
+  if (c.recipient) parts.push(`대상=${c.recipient}`)
+  if (c.phoneNumber) parts.push(`번호=${c.phoneNumber}`)
+  if (c.query) parts.push(`검색어=${c.query}`)
+  if (c.message) parts.push(`본문="${c.message}"`)
+  return parts.join(' ')
 }

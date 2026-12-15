@@ -19,6 +19,8 @@ ui.mountUi(async (cfg: AppConfig) => {
 const config = await loadConfig(bridge)
 ui.fillSettings(config)
 if (!config.sttApiKey) ui.log('OpenRouter API 키가 없습니다. [설정]에서 입력하세요.')
+if (!config.nluUrl) ui.log('Azure OpenAI URL 이 빌드에 없습니다(.env.local 의 VITE_NLU_URL). 말로 하기는 규칙 기반으로 동작합니다.')
+else if (!config.nluApiKey) ui.log('Azure OpenAI API 키가 없습니다. 말로 하기를 쓰려면 [설정]에서 입력하세요.')
 
 app = new PhoneServiceApp(bridge, config)
 
