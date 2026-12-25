@@ -1,8 +1,10 @@
 import type { EvenAppBridge } from '@evenrealities/even_hub_sdk'
 
 export interface AppConfig {
-  mcpUrl: string
-  mcpToken: string
+  /** G2 Bridge 주소 (빌드 값) */
+  bridgeUrl: string
+  /** G2 Bridge 앱 화면에 표시되는 토큰 */
+  bridgeToken: string
   sttUrl: string
   sttModel: string
   sttApiKey: string
@@ -15,11 +17,12 @@ export interface AppConfig {
 const STORAGE_KEY = 'phoneservice.config'
 
 /** 저장된 설정을 무시하고 항상 빌드 기본값을 쓰는 항목 */
-const BUILD_ONLY_KEYS: (keyof AppConfig)[] = ['nluUrl', 'nluModel']
+const BUILD_ONLY_KEYS: (keyof AppConfig)[] = ['bridgeUrl', 'nluUrl', 'nluModel']
 
 export const DEFAULT_CONFIG: AppConfig = {
-  mcpUrl: import.meta.env.VITE_MCP_URL || 'http://localhost:3000/mcp',
-  mcpToken: import.meta.env.VITE_MCP_TOKEN || '',
+  // 휴대폰의 G2 Bridge 앱 (phone 모듈)
+  bridgeUrl: import.meta.env.VITE_BRIDGE_URL || 'http://127.0.0.1:8765',
+  bridgeToken: import.meta.env.VITE_BRIDGE_TOKEN || '',
   // OpenRouter Speech-to-Text. 모델 목록: GET https://openrouter.ai/api/v1/audio/transcriptions/models
   sttUrl: import.meta.env.VITE_STT_URL || 'https://openrouter.ai/api/v1/audio/transcriptions',
   sttModel: import.meta.env.VITE_STT_MODEL || 'qwen/qwen-audio-3.1-asr-flash',
@@ -46,7 +49,7 @@ export async function loadConfig(bridge: EvenAppBridge): Promise<AppConfig> {
     }
     const merged = { ...DEFAULT_CONFIG }
     for (const key of Object.keys(merged) as (keyof AppConfig)[]) {
-      // Azure OpenAI URL·배포 이름은 설정 화면에서 바꾸지 않고 항상 빌드 값(.env.local)을 따른다
+      // 브릿지 주소, Azure OpenAI URL·배포 이름은 설정 화면에서 바꾸지 않고 항상 빌드 값(.env.local)을 따른다
       if (BUILD_ONLY_KEYS.includes(key)) continue
       const v = saved[key]
       if (typeof v === 'string' && v.trim() !== '') merged[key] = v.trim()

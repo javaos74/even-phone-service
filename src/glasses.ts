@@ -26,15 +26,37 @@ const NAME_LIST = 'list'
 const NAME_BODY = 'body'
 const NAME_FOOTER = 'footer'
 
-/** 리스트 항목 제한: 최대 20개, 항목당 64자 */
+/**
+ * 리스트 항목 제한: 최대 20개, 항목당 63 바이트(UTF-8).
+ * 64바이트 이상이면 페이지 전체가 거부된다(시뮬레이터 실측, 한글은 글자당 3바이트 → 약 21자).
+ */
 export const MAX_LIST_ITEMS = 20
-const MAX_ITEM_CHARS = 64
+export const MAX_ITEM_BYTES = 63
 /** 텍스트 컨테이너 생성/재구성 시 최대 1000자 */
 const MAX_TEXT_CHARS = 1000
 
 export function truncate(s: string, max: number): string {
   const chars = [...s]
   return chars.length <= max ? s : chars.slice(0, max - 1).join('') + '…'
+}
+
+const encoder = new TextEncoder()
+export function byteLength(s: string): number {
+  return encoder.encode(s).length
+}
+
+/** UTF-8 바이트 기준으로 자른다(말줄임표 3바이트 포함) */
+export function truncateBytes(s: string, maxBytes: number): string {
+  if (byteLength(s) <= maxBytes) return s
+  let out = ''
+  let used = 0
+  for (const ch of s) {
+    const b = byteLength(ch)
+    if (used + b > maxBytes - 3) break
+    out += ch
+    used += b
+  }
+  return out.trimEnd() + '…'
 }
 
 type PageKind = 'list' | 'text'
@@ -54,7 +76,7 @@ export class Glasses {
   }
 
   async showList(header: string, items: string[], footer: string): Promise<boolean> {
-    const names = items.slice(0, MAX_LIST_ITEMS).map(i => truncate(i, MAX_ITEM_CHARS))
+    const names = items.slice(0, MAX_LIST_ITEMS).map(i => truncateBytes(i, MAX_ITEM_BYTES))
     if (names.length === 0) names.push(' ')
     const list = new ListContainerProperty({
       xPosition: 0,

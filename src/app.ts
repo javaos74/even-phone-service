@@ -1,7 +1,7 @@
-// 전화서비스 앱의 화면 흐름(메뉴 → 음성 입력 → MCP 호출 → 결과/확인).
+// 전화서비스 앱의 화면 흐름(메뉴 → 음성 입력 → G2 Bridge 호출 → 결과/확인).
 import { AudioInputSource, OsEventTypeList, type EvenAppBridge, type EvenHubEvent } from '@evenrealities/even_hub_sdk'
 import type { AppConfig } from './config'
-import { Glasses, MAX_LIST_ITEMS, truncate } from './glasses'
+import { byteLength, Glasses, MAX_ITEM_BYTES, MAX_LIST_ITEMS, truncate, truncateBytes } from './glasses'
 import {
   cleanMessageBody,
   extractName,
@@ -12,11 +12,14 @@ import {
   phoneLabel,
 } from './korean'
 import { nluConfigured, parseCommand, polishMessage, type NluSettings, type ParsedCommand } from './intent'
-import { errorMessage, PhoneMcp, type Contact, type SmsMessage } from './mcp'
+import { errorMessage, PhoneBridge, type Contact, type InitialsMode, type SmsMessage } from './phone'
 import { transcribeKorean, VoiceRecorder, type RecorderOptions } from './stt'
 import * as ui from './ui'
 
 const APP_TITLE = '전화서비스'
+/** 문자 검색 결과 목록: BLE 전송량을 줄이기 위해 항목 수를 제한 */
+const SMS_LIST_ITEMS = 10
+
 const MENU = ['0. 말로 하기', '1. 주소록 찾기', '2. 전화걸기', '3. 문자 보내기', '4. 문자 검색']
 const HINT_LIST = '탭: 선택 · 두 번 탭: 뒤로'
 
@@ -24,6 +27,8 @@ interface Handlers {
   onSelect?: (index: number) => void
   onTap?: () => void
   onBack?: () => void
+  /** 텍스트 화면에서 위/아래로 밀기 (리스트 컨테이너는 펌웨어가 처리해 이벤트가 오지 않음) */
+  onScroll?: (dir: 'up' | 'down') => void
 }
 
 interface Recipient {
@@ -47,25 +52,27 @@ function eventTypeOf(envelope?: { eventType?: OsEventTypeList }): OsEventTypeLis
 
 export class PhoneServiceApp {
   private glasses: Glasses
-  private mcp: PhoneMcp
+  private phone: PhoneBridge
   private handlers: Handlers = {}
   private pendingCancel: (() => void) | null = null
   private recorder: VoiceRecorder | null = null
   private micOn = false
   private progressBusy = false
   private stopped = false
+  /** 메인 메뉴에서 마지막으로 고른 항목 (돌아오면 그 자리에서 시작) */
+  private menuIndex = 0
 
   constructor(
     private bridge: EvenAppBridge,
     private config: AppConfig,
   ) {
     this.glasses = new Glasses(bridge)
-    this.mcp = new PhoneMcp(config.mcpUrl, config.mcpToken)
+    this.phone = new PhoneBridge(config.bridgeUrl, config.bridgeToken)
   }
 
   updateConfig(config: AppConfig) {
     this.config = config
-    this.mcp.reconfigure(config.mcpUrl, config.mcpToken)
+    this.phone.reconfigure(config.bridgeUrl, config.bridgeToken)
   }
 
   // ───────────────────────────── 메인 루프 ─────────────────────────────
@@ -80,11 +87,13 @@ export class PhoneServiceApp {
     ]
     while (!this.stopped) {
       ui.setStatus('idle', '대기 중')
-      const idx = await this.choose(APP_TITLE, MENU, '탭: 선택 · 두 번 탭: 종료', {
+      // 메인 메뉴는 처음↔끝이 이어지도록(0에서 위로 → 4, 4에서 아래로 → 0) 직접 그리는 메뉴를 쓴다
+      const idx = await this.chooseWrapped(APP_TITLE, MENU, this.menuIndex, '탭: 선택 · 두 번 탭: 종료', {
         // 첫 화면에서 두 번 탭 → 시스템 종료 확인 대화상자. 취소하면 그대로 남는다.
         onBack: () => void this.glasses.run(() => this.bridge.shutDownPageContainer(1)).catch(() => {}),
       })
       if (idx === null || this.stopped) continue
+      this.menuIndex = idx
       try {
         await flows[idx]?.()
       } catch (err) {
@@ -155,14 +164,14 @@ export class PhoneServiceApp {
 
   private async confirmCall(target: Recipient): Promise<boolean> {
     const header = '전화걸기'
-    // 서버의 2단계 확인 규칙: confirm=false 로 번호 확인 → 사용자 승인 → confirm=true
-    const preview = await this.busy(header, '번호 확인 중…', () => this.mcp.makeCall(target.number, false))
+    // 브릿지의 2단계 규칙: preview로 번호 확정·confirmId 발급 → 사용자 승인 → dial(confirmId)
+    const preview = await this.busy(header, '번호 확인 중…', () => this.phone.previewCall(target.number))
     const number = preview.phoneNumber || target.number
     const who = target.name ? `${target.name}\n` : ''
     const ok = await this.message(header, `${who}${formatPhone(number)}\n\n이 번호로 전화를 걸까요?`, '탭: 전화 걸기 · 두 번 탭: 취소')
     if (!ok) return false
 
-    const result = await this.busy(header, '전화 거는 중…', () => this.mcp.makeCall(number, true))
+    const result = await this.busy(header, '전화 거는 중…', () => this.phone.dial(preview.confirmId))
     ui.log(`전화 발신: ${target.name ?? ''} ${formatPhone(number)} (${result.status})`)
     await this.message(header, `${who}${formatPhone(number)}\n\n전화를 걸었습니다.\n휴대폰에서 통화를 진행하세요.`, '탭: 처음으로')
     return true
@@ -200,7 +209,8 @@ export class PhoneServiceApp {
         }
       }
 
-      const preview = await this.busy(header, '내용 확인 중…', () => this.mcp.sendSms(target.number, body, false))
+      // 브릿지가 받는 번호와 본문을 확정하고 confirmId를 발급한다 (보내지 않음)
+      const preview = await this.busy(header, '내용 확인 중…', () => this.phone.previewSms(target.number, body))
       const to = preview.to || target.number
       const shownWho = target.name ? `${target.name} (${formatPhone(to)})` : formatPhone(to)
 
@@ -211,7 +221,7 @@ export class PhoneServiceApp {
       if (choice === 1) continue
       if (choice !== 0) return false
 
-      const result = await this.busy(header, '보내는 중…', () => this.mcp.sendSms(to, body, true))
+      const result = await this.busy(header, '보내는 중…', () => this.phone.sendSms(preview.confirmId))
       ui.log(`문자 발송: ${shownWho} "${truncate(body, 30)}" (${result.status})`)
       await this.message(header, `받는 사람: ${shownWho}\n\n문자를 보냈습니다.`, '탭: 처음으로')
       return true
@@ -237,16 +247,16 @@ export class PhoneServiceApp {
       const found: SmsMessage[] = []
 
       if (number) {
-        found.push(...(await this.mcp.searchSms({ phoneNumber: number })))
+        found.push(...(await this.phone.searchSms({ phoneNumber: number })))
       } else {
-        // 키워드(본문) 검색 + 같은 이름의 연락처가 있으면 그 번호로도 검색
-        found.push(...(await this.mcp.searchSms({ query })))
-        const contacts = await this.searchContacts(query, 5).catch(() => [] as Contact[])
+        // 키워드(본문) 검색 + 같은 이름의 연락처가 있으면 그 번호로도 검색.
+        // 초성만 같은 연락처까지 넣으면 "택배" → ㅌㅂ 연락처들의 문자가 섞이므로 이름 일치만 쓴다
+        found.push(...(await this.phone.searchSms({ query })))
+        const contacts = await this.searchContacts(query, 5, 'never').catch(() => [] as Contact[])
         const numbers = contacts.flatMap(c => c.phones.map(p => ({ name: c.name, number: p.number }))).slice(0, 5)
-        for (const n of numbers) {
-          names.set(phoneKey(n.number), n.name)
-          found.push(...(await this.mcp.searchSms({ phoneNumber: n.number })))
-        }
+        numbers.forEach(n => names.set(phoneKey(n.number), n.name))
+        const byNumber = await Promise.all(numbers.map(n => this.phone.searchSms({ phoneNumber: n.number })))
+        byNumber.forEach(list => found.push(...list))
       }
 
       const seen = new Set<string>()
@@ -257,7 +267,7 @@ export class PhoneServiceApp {
         return true
       })
       unique.sort((a, b) => String(b.received).localeCompare(String(a.received)))
-      return { messages: unique.slice(0, MAX_LIST_ITEMS), names }
+      return { messages: unique.slice(0, SMS_LIST_ITEMS), names }
     })
 
     if (messages.length === 0) {
@@ -265,16 +275,44 @@ export class PhoneServiceApp {
       return
     }
 
-    const whoOf = (m: SmsMessage) => names.get(phoneKey(m.number)) ?? formatPhone(m.number || '알 수 없음')
+    const nameOf = (m: SmsMessage) => names.get(phoneKey(m.number))
+    const whoOf = (m: SmsMessage) => nameOf(m) ?? formatPhone(m.number || '알 수 없음')
+    // 안경으로 보내는 양을 줄인다: 문자 내용을 앞에, 보낸 사람은 뒤에 짧게. 전문은 상세 화면에서
+    const itemOf = (m: SmsMessage) => {
+      const suffix = ` · ${truncateBytes(whoOf(m), 20)}`
+      const body = m.body.replace(/\s+/g, ' ').trim() || '(내용 없음)'
+      return truncateBytes(body, MAX_ITEM_BYTES - byteLength(suffix)) + suffix
+    }
     while (true) {
-      const items = messages.map(m => `${shortDate(m.received)} ${whoOf(m)}: ${m.body.replace(/\s+/g, ' ')}`)
-      const i = await this.choose(`${header}: ${query} (${messages.length}건)`, items)
+      const i = await this.choose(`${header}: ${query} (${messages.length}건)`, messages.map(itemOf))
       if (i === null) return
       const m = messages[i]
-      const dir = m.box === 'sent' ? '보낸 문자' : '받은 문자'
-      await this.message(header, `${dir} · ${whoOf(m)}\n${m.received}\n\n${m.body}`, '탭: 목록으로')
+      if (await this.smsDetail(m, whoOf(m), nameOf(m))) return
     }
   }
+
+  /** 문자 내용 보기 → 탭하면 보낸(받는) 사람에게 전화 걸기/문자 보내기. 작업을 끝까지 수행했으면 true */
+  private async smsDetail(m: SmsMessage, who: string, name?: string): Promise<boolean> {
+    const header = '문자 검색'
+    const dir = m.box === 'sent' ? '보낸 문자' : '받은 문자'
+    const number = dialableNumber(m.number)
+    const body = `${dir} · ${who}\n${m.received}\n\n${m.body}`
+    while (true) {
+      const tapped = await this.message(header, body, number ? '탭: 전화·문자 · 두 번 탭: 목록으로' : '탭: 목록으로')
+      if (!tapped || !number) return false
+      const target: Recipient = { name, number }
+      const actions = [
+        { label: `전화 걸기  ${formatPhone(number)}`, run: () => this.confirmCall(target) },
+        { label: `문자 보내기  ${formatPhone(number)}`, run: () => this.composeSms(target) },
+        { label: '목록으로', run: async () => false },
+      ]
+      const k = await this.choose(who, actions.map(a => a.label))
+      if (k === null) continue // 두 번 탭: 문자 내용으로 돌아감
+      if (k === actions.length - 1) return false
+      if (await actions[k].run()) return true
+    }
+  }
+
 
   // ───────────────────────────── 공통 단계 ─────────────────────────────
 
@@ -385,13 +423,9 @@ export class PhoneServiceApp {
     return this.pickRecipient(header, `${ask}\n이름 또는 전화번호를 말하세요`)
   }
 
-  private async searchContacts(name: string, limit = 10): Promise<Contact[]> {
-    let contacts = await this.mcp.findContact(name, limit)
-    // STT 가 "홍 길동"처럼 띄어 쓴 경우 공백 없이 다시 검색
-    if (contacts.length === 0 && /\s/.test(name)) {
-      contacts = await this.mcp.findContact(name.replace(/\s+/g, ''), limit)
-    }
-    return contacts
+  private async searchContacts(name: string, limit = 10, initials: InitialsMode = 'auto'): Promise<Contact[]> {
+    // 브릿지가 공백을 무시하고 비교하므로("홍 길동" = "홍길동") 다시 검색할 필요가 없다
+    return this.phone.findContact(name, limit, initials)
   }
 
   /**
@@ -536,6 +570,53 @@ export class PhoneServiceApp {
     })
   }
 
+  /**
+   * 처음과 끝이 이어지는 선택 메뉴. 리스트 컨테이너는 위/아래 이동을 펌웨어가 처리해 앱에 이벤트가 오지 않고
+   * 선택 위치도 정할 수 없으므로, 텍스트 화면에 ▶ 표시를 그리고 위/아래 밀기를 직접 처리한다.
+   * 탭 → 선택한 번호, 두 번 탭(뒤로) → null
+   */
+  private chooseWrapped(
+    header: string,
+    items: string[],
+    start = 0,
+    footer = HINT_LIST,
+    override: Handlers = {},
+  ): Promise<number | null> {
+    this.cancelPending()
+    const n = items.length
+    let index = Math.min(Math.max(start, 0), n - 1)
+    const body = () => items.map((item, i) => `${i === index ? '▶' : '    '} ${item}`).join('\n')
+    return new Promise(resolve => {
+      let done = false
+      const finish = (v: number | null) => {
+        if (done) return
+        done = true
+        this.handlers = {}
+        this.pendingCancel = null
+        resolve(v)
+      }
+      this.pendingCancel = () => finish(null)
+      ui.setMirror(`[${header}]\n${body()}`)
+      void this.glasses.showText(header, body(), footer).then(ok => {
+        if (done) return
+        if (!ok) {
+          console.error('메뉴 화면 표시 실패')
+          ui.setStatus('error', '화면 표시 실패')
+        }
+        this.handlers = {
+          onScroll: dir => {
+            index = (index + (dir === 'up' ? -1 : 1) + n) % n
+            ui.setMirror(`[${header}]\n${body()}`)
+            void this.glasses.updateBody(body())
+          },
+          onTap: () => finish(index),
+          onBack: () => finish(null),
+          ...override,
+        }
+      })
+    })
+  }
+
   /** 텍스트 안내 화면. 탭 → true, 두 번 탭 → false */
   private message(header: string, body: string, footer: string): Promise<boolean> {
     this.cancelPending()
@@ -592,6 +673,16 @@ export class PhoneServiceApp {
       return
     }
 
+    // 텍스트 화면에서 위/아래로 밀기
+    if (textType === OsEventTypeList.SCROLL_TOP_EVENT || sysType === OsEventTypeList.SCROLL_TOP_EVENT) {
+      this.handlers.onScroll?.('up')
+      return
+    }
+    if (textType === OsEventTypeList.SCROLL_BOTTOM_EVENT || sysType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
+      this.handlers.onScroll?.('down')
+      return
+    }
+
     if (event.listEvent && listType === OsEventTypeList.CLICK_EVENT) {
       this.handlers.onSelect?.(event.listEvent.currentSelectItemIndex ?? 0)
       return
@@ -611,17 +702,14 @@ export class PhoneServiceApp {
       this.micOn = false
       void this.bridge.audioControl(false)
     }
-    void this.mcp.close()
   }
 }
 
 /** "2024-05-01 13:45" → "05/01" (오늘이면 시:분) */
-function shortDate(received: string): string {
-  const m = /(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(received ?? '')
-  if (!m) return ''
-  const now = new Date()
-  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
-  return `${m[1]}-${m[2]}-${m[3]}` === today ? `${m[4]}:${m[5]}` : `${m[2]}/${m[3]}`
+/** 전화/문자를 보낼 수 있는 번호면 그대로, 아니면(발신자 이름·빈 값) 빈 문자열 */
+function dialableNumber(n: string | undefined): string {
+  const v = (n ?? '').trim()
+  return v.replace(/\D/g, '').length >= 3 && /^[+\d\s()-]+$/.test(v) ? v : ''
 }
 
 /** 기록용 해석 결과 요약 */

@@ -5,7 +5,7 @@ G2 안경에서 한국어 음성으로 휴대폰의 전화·문자 기능을 사
 - 문자 보내기: 받는 사람과 내용을 말하고 확인하면 문자를 보냅니다.
 - 문자 검색: 단어나 보낸 사람 이름으로 받은/보낸 문자를 찾습니다.
 
-휴대폰(Termux)에서 실행하는 전화/문자 MCP 서버(http://localhost:3000/mcp)와 OpenRouter 음성인식이 필요합니다.
+휴대폰에 G2 Bridge 앱(전화·문자 기능)과 OpenRouter 음성인식이 필요합니다.
 
 개발자: Charles Kim
 소스: https://github.com/javaos74/even-phone-service

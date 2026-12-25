@@ -1,8 +1,8 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
-  readonly VITE_MCP_URL?: string
-  readonly VITE_MCP_TOKEN?: string
+  readonly VITE_BRIDGE_URL?: string
+  readonly VITE_BRIDGE_TOKEN?: string
   readonly VITE_STT_URL?: string
   readonly VITE_STT_MODEL?: string
   readonly VITE_STT_API_KEY?: string

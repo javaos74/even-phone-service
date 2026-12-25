@@ -2,7 +2,7 @@
   "package_id": "com.charles.phoneservice",
   "edition": "202601",
   "name": "전화서비스",
-  "version": "0.2.1",
+  "version": "0.3.5",
   "min_sdk_version": "0.0.16",
   "entrypoint": "index.html",
   "permissions": [
@@ -12,8 +12,8 @@
     },
     {
       "name": "network",
-      "desc": "휴대폰의 전화/문자 MCP 서버(localhost:3000), OpenRouter 음성인식(STT), Azure OpenAI(자연어 해석)에 연결합니다.",
-      "whitelist": ["http://localhost:3000", "https://openrouter.ai", "https://charles-agent-resource.services.ai.azure.com", "https://charles-agent-resource.openai.azure.com"]
+      "desc": "휴대폰의 G2 Bridge 앱(127.0.0.1:8765, 주소록·문자·전화), OpenRouter 음성인식(STT), Azure OpenAI(자연어 해석)에 연결합니다.",
+      "whitelist": ["http://127.0.0.1:8765", "https://openrouter.ai", "https://charles-agent-resource.services.ai.azure.com", "https://charles-agent-resource.openai.azure.com"]
     }
   ],
   "supported_languages": ["ko"]

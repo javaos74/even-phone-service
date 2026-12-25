@@ -15,11 +15,11 @@ let mirrorEl: HTMLPreElement
 let logEl: HTMLUListElement
 let form: HTMLFormElement
 
-type FieldKey = Exclude<keyof AppConfig, 'nluUrl' | 'nluModel'>
+type FieldKey = Exclude<keyof AppConfig, 'bridgeUrl' | 'nluUrl' | 'nluModel'>
 
 const FIELDS: { key: FieldKey; label: string; type: string; placeholder: string }[] = [
-  { key: 'mcpUrl', label: 'MCP 서버 URL', type: 'url', placeholder: 'http://localhost:3000/mcp' },
-  { key: 'mcpToken', label: 'MCP 토큰 (선택)', type: 'password', placeholder: 'MCP_TOKEN 값' },
+  // 브릿지 주소는 빌드 값(VITE_BRIDGE_URL), 토큰은 G2 Bridge 앱 화면에 표시된 값
+  { key: 'bridgeToken', label: 'G2 Bridge 토큰', type: 'text', placeholder: 'ABCD...' },
   { key: 'sttUrl', label: 'OpenRouter STT URL', type: 'url', placeholder: 'https://openrouter.ai/api/v1/audio/transcriptions' },
   { key: 'sttModel', label: 'STT 모델', type: 'text', placeholder: 'qwen/qwen-audio-3.1-asr-flash' },
   { key: 'sttApiKey', label: 'OpenRouter API 키', type: 'password', placeholder: 'sk-or-v1-...' },
